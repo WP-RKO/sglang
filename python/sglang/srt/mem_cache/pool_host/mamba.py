@@ -892,11 +892,6 @@ class MambaPoolHost(HostKVCache):
         Only page-first layouts are supported for mamba storage zero-copy because
         each page slot in temporal/conv buffers is directly addressable.
         """
-        if self.slot_state_device_tensors:
-            raise NotImplementedError(
-                "Mamba storage zero-copy does not carry registered slot side "
-                "states; use a whole-page storage backend."
-            )
         assert len(indices) % self.page_size == 0
         if self.layout not in ["page_first", "page_first_direct"]:
             raise ValueError(
@@ -909,6 +904,7 @@ class MambaPoolHost(HostKVCache):
         # Compute base pointers once; each page pointer is offset from these bases.
         temporal_base_ptr = self.temporal_buffer.data_ptr()
         conv_base_ptrs = [buf.data_ptr() for buf in self.conv_buffer]
+        side_base_ptrs = [buf.data_ptr() for buf in self.slot_state_buffers]
         # Component sizes are constant across pages, so precompute once as well.
         temporal_element_size = (
             self.page_size
@@ -925,6 +921,11 @@ class MambaPoolHost(HostKVCache):
             )
             for i in range(len(self.conv_state_shapes))
         ]
+        side_row_bytes = [
+            state[0].numel() * state.element_size()
+            for state in self.slot_state_buffers
+        ]
+        side_element_sizes = [self.page_size * row_bytes for row_bytes in side_row_bytes]
 
         for i in range(0, len(indices), self.page_size):
             # Emit component pointers in stable order: temporal first (dropped
@@ -951,6 +952,11 @@ class MambaPoolHost(HostKVCache):
                 )
                 ptr_list.append(conv_ptr)
                 element_size_list.append(conv_element_sizes[j])
+            # Side states are per-slot rows with no layer axis; each page
+            # component is the page_size consecutive rows starting at indices[i].
+            for j, side_base_ptr in enumerate(side_base_ptrs):
+                ptr_list.append(side_base_ptr + indices[i] * side_row_bytes[j])
+                element_size_list.append(side_element_sizes[j])
         return ptr_list, element_size_list
 
     def is_stride_page_aligned(self, page_size_bytes: int = 4096) -> bool:

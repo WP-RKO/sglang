@@ -1,0 +1,94 @@
+# syntax=docker/dockerfile:1
+#
+# L2 source overlay for the layered internal build. The base image is a L1
+# builder produced from docker/Dockerfile --target framework. This file avoids
+# BuildKit-only RUN mounts so it can also be built with kaniko.
+
+ARG BUILDER_IMAGE
+FROM ${BUILDER_IMAGE}
+
+ARG BUILD_TYPE=all
+ARG CRATES_MIRROR=
+ARG SGLANG_BUILD_RUST_EXTS=all
+ARG MOONCAKE_FORK_COMMIT=
+ARG CRATES_VENDOR_TAG=
+ARG KERNEL_CONFIG_DEVICE_NAME=
+ARG MC_EP_IDLE_TIMEOUT_SECS=0
+ARG MC_RDMA_NOTIFY_ENABLED=0
+ARG SGLANG_BUILD_COMMIT=unknown
+ARG SGLANG_BUILD_URL=
+ARG SGLANG_IMAGE_TAG=local/sglang:dev
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    CUDA_HOME=/usr/local/cuda \
+    PATH="/opt/sglang/bin:/root/.cargo/bin:/usr/local/nvidia/bin:/usr/local/cuda/bin:${PATH}" \
+    LD_LIBRARY_PATH="/usr/local/nvidia/lib:/usr/local/nvidia/lib64:${LD_LIBRARY_PATH}" \
+    VIRTUAL_ENV=/opt/sglang \
+    UV_LINK_MODE=copy \
+    MC_EP_IDLE_TIMEOUT_SECS=${MC_EP_IDLE_TIMEOUT_SECS} \
+    MC_RDMA_NOTIFY_ENABLED=${MC_RDMA_NOTIFY_ENABLED} \
+    SGLANG_KERNEL_CONFIG_DEVICE_NAME=${KERNEL_CONFIG_DEVICE_NAME}
+
+WORKDIR /sgl-workspace
+
+RUN rm -f /etc/apt/sources.list.d/nvidia-devtools.list \
+    && if [ -n "${CRATES_MIRROR}" ]; then \
+        mkdir -p /root/.cargo; \
+        printf '[source.crates-io]\nreplace-with = "mirror"\n[source.mirror]\nregistry = "%s"\n' "${CRATES_MIRROR}" > /root/.cargo/config.toml; \
+    fi
+
+COPY . /sgl-workspace/sglang/
+COPY docker/ci/staged/router/ /tmp/router-artifact/
+COPY docker/ci/staged/mooncake/ /tmp/mooncake-fork-wheels/
+COPY docker/ci/staged/vendor/ /tmp/crates-vendor/
+
+RUN rm -rf /sgl-workspace/sglang/docker/ci/staged \
+    && if [ -f /tmp/crates-vendor/crates-vendor.tar.gz ]; then \
+        mkdir -p /sgl-workspace/vendor \
+        && tar -xzf /tmp/crates-vendor/crates-vendor.tar.gz -C /sgl-workspace/vendor \
+        && printf '[source.crates-io]\nreplace-with = "vendored-sources"\n[source.vendored-sources]\ndirectory = "/sgl-workspace/vendor"\n' > /root/.cargo/config.toml; \
+    fi \
+    && rm -rf /tmp/crates-vendor
+
+RUN cd /sgl-workspace/sglang \
+    && SGLANG_BUILD_RUST_EXTS="${SGLANG_BUILD_RUST_EXTS}" \
+       uv pip install --no-deps --no-build-isolation -e "python[${BUILD_TYPE}]" \
+    && (find /opt/sglang/lib -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true)
+
+RUN if [ -x /tmp/router-artifact/sgl-router ]; then \
+        install -D -m 0755 /tmp/router-artifact/sgl-router /opt/sglang/bin/sgl-router; \
+    elif [ ! -x /opt/sglang/bin/sgl-router ]; then \
+        echo "WARNING: sgl-router binary is not present in this image"; \
+    fi \
+    && rm -rf /tmp/router-artifact
+
+RUN for whl in /tmp/mooncake-fork-wheels/*.whl; do \
+        [ -e "${whl}" ] || continue; \
+        echo "Overlaying Mooncake fork wheel: ${whl}"; \
+        uv pip uninstall mooncake-transfer-engine-cuda13 >/dev/null 2>&1 || true; \
+        uv pip install --no-deps --force-reinstall "${whl}"; \
+    done \
+    && rm -rf /tmp/mooncake-fork-wheels
+
+RUN python3 -c "import mooncake, sglang; print('smoke ok:', sglang.__file__, getattr(mooncake, '__file__', ''))"
+
+ENV SGLANG_RUST_BUILD_MODE=never \
+    SGLANG_BUILD_COMMIT=${SGLANG_BUILD_COMMIT:-unknown} \
+    SGLANG_BUILD_URL=${SGLANG_BUILD_URL:-} \
+    SGLANG_IMAGE_TAG=${SGLANG_IMAGE_TAG:-local/sglang:dev}
+
+WORKDIR /sgl-workspace/sglang
+
+LABEL org.opencontainers.image.source="https://github.com/sgl-project/sglang" \
+      org.opencontainers.image.revision="${SGLANG_BUILD_COMMIT}" \
+      org.opencontainers.image.version="${SGLANG_IMAGE_TAG}" \
+      org.opencontainers.image.url="${SGLANG_BUILD_URL}" \
+      ai.sglang.build.commit="${SGLANG_BUILD_COMMIT}" \
+      ai.sglang.build.url="${SGLANG_BUILD_URL}" \
+      ai.sglang.image.tag="${SGLANG_IMAGE_TAG}" \
+      ai.sglang.build.type="thin" \
+      ai.sglang.mooncake.commit="${MOONCAKE_FORK_COMMIT}" \
+      ai.sglang.crates.vendor="${CRATES_VENDOR_TAG}" \
+      ai.sglang.kernel.config.device="${KERNEL_CONFIG_DEVICE_NAME}"
+
+CMD ["/bin/bash"]

@@ -57,6 +57,83 @@ from sglang.srt.mem_cache.kv.alloc.demand import (
 )
 from sglang.srt.mem_cache.kv.state_storage import StateStorage
 
+_MOE_ACTIVATION_BYTES_PER_TOKEN = 0
+_ACTIVATION_CAP_UNSET = object()
+
+
+def register_moe_activation_bytes_per_token(bytes_per_token: int) -> None:
+    """Register per-token MoE activation scratch bytes for prefill admission.
+
+    Layers call this once their local GEMM dimensions are known. The largest
+    registration wins because layers run sequentially and their scratch can be
+    reused; the peak single-layer footprint is what admission must leave free.
+    Default 0 keeps admission on the existing token-only accounting.
+    """
+    global _MOE_ACTIVATION_BYTES_PER_TOKEN
+    value = int(bytes_per_token)
+    if value > _MOE_ACTIVATION_BYTES_PER_TOKEN:
+        _MOE_ACTIVATION_BYTES_PER_TOKEN = value
+
+
+def get_moe_activation_bytes_per_token() -> int:
+    return _MOE_ACTIVATION_BYTES_PER_TOKEN
+
+
+def _moe_activation_safety_margin() -> float:
+    from sglang.srt.runtime_context import get_context, get_schedule
+
+    if get_context().is_config_namespace_published("schedule"):
+        margin = get_schedule().moe_activation_safety_margin
+        if margin is not None:
+            return float(margin)
+    return 3.0
+
+
+def _free_device_memory_bytes() -> Optional[int]:
+    try:
+        from sglang.srt.platforms import current_platform
+
+        free_bytes, _ = current_platform.get_available_memory()
+        return int(free_bytes)
+    except Exception:
+        return None
+
+def _synchronize_prefill_chunk_ceiling(
+    tokens: Optional[int],
+) -> Optional[int]:
+    """Take the minimum chunk ceiling across TP ranks.
+
+    The ceiling derives from each rank's free device memory, which differs by
+    visibility even when the model, batch and cache state match. A divergent
+    ceiling makes TP ranks schedule different chunk shapes; synchronize with
+    MIN so every rank cuts at the most constrained rank's limit. None means no
+    cap and is encoded as the maximum value.
+    """
+    try:
+        import torch
+        import torch.distributed as dist
+
+        if not (dist.is_available() and dist.is_initialized()):
+            return tokens
+        from sglang.srt.runtime_context import get_parallel
+
+        group = get_parallel().tp_group
+        if group is None or group.world_size <= 1:
+            return tokens
+        sentinel = (1 << 62)
+        value = torch.tensor(
+            [sentinel if tokens is None else int(tokens)], dtype=torch.int64
+        )
+        dist.all_reduce(
+            value, op=dist.ReduceOp.MIN, group=group.cpu_group
+        )
+        synced = int(value.item())
+        return None if synced >= sentinel else synced
+    except Exception:
+        return tokens
+
+
+
 
 def estimate_swa_kv_tokens(
     extend_input_len: int,
@@ -228,9 +305,43 @@ class PrefillBudget:
         self.total_offset = num_mixed_decode_tokens
         self.current_offset = num_mixed_decode_tokens
         self.swa_offset = 0
+        self._activation_affordable_cache = _ACTIVATION_CAP_UNSET
 
     def ceil_paged_tokens(self, tokens: int) -> int:
         return -(-tokens // self.page_size) * self.page_size
+
+    def _activation_affordable_tokens(self) -> Optional[int]:
+        """Tokens whose registered MoE activation scratch fits free device memory.
+
+        Read once per budget, i.e. once per scheduling pass, because
+        ``mem_get_info`` synchronizes the device. None when no W4A8 MoE path
+        registered a footprint or the cap is disabled/unavailable.
+        """
+        cached = self._activation_affordable_cache
+        if cached is not _ACTIVATION_CAP_UNSET:
+            return cached
+        bytes_per_token = get_moe_activation_bytes_per_token()
+        affordable = None
+        if bytes_per_token > 0:
+            margin = _moe_activation_safety_margin()
+            if margin > 0:
+                free_bytes = _free_device_memory_bytes()
+                if free_bytes is not None:
+                    affordable = max(0, int(free_bytes / (bytes_per_token * margin)))
+                affordable = _synchronize_prefill_chunk_ceiling(affordable)
+        self._activation_affordable_cache = affordable
+        return affordable
+
+    def _activation_chunk_limit(
+        self, chunk_limit: Optional[int], *, granule: int = 1
+    ) -> Optional[int]:
+        if chunk_limit is None:
+            return None
+        affordable = self._activation_affordable_tokens()
+        if affordable is None:
+            return chunk_limit
+        affordable = affordable // granule * granule
+        return min(chunk_limit, affordable)
 
     def prepare_load_back(
         self,
@@ -406,6 +517,11 @@ class PrefillBudget:
         which ``total_tokens`` charges and ``extend_input_len`` leaves out.
         ``decode_projection`` is given, under `projects_decodes`, for a
         request that decodes an exact length (`_future_fits`)."""
+        chunk_limit = self._activation_chunk_limit(
+            chunk_limit, granule=chunk_granule(self.page_size, chunk_align)
+        )
+        if chunk_limit is not None and chunk_limit <= 0:
+            return False, None
         return (
             (True, chunk_limit)
             if self._future_fits(total_tokens, state_slots, decode_projection)
@@ -447,6 +563,11 @@ class PrefillBudget:
         """Whether the selected shape fits. ``admitted_chunk_limit`` (the
         chunk limit admission chose) and ``cached_tokens`` are for budgets
         that price a request's chunking; a fixed pool charges tokens."""
+        limit = self._activation_chunk_limit(
+            admitted_chunk_limit if admitted_chunk_limit is not None else chunk_limit
+        )
+        if limit is not None and limit <= 0:
+            return False
         return paged_input + state_slots * self.state_slot_cost <= min(
             self.remaining_current, self.remaining_total
         ) and self.state_slots_fit(state_slots)
@@ -473,7 +594,10 @@ class PrefillBudget:
         request_rows: int = 0,
         chunk_align: int | None = None,
     ) -> int | None:
-        return chunk_limit
+        limit = self._activation_chunk_limit(
+            chunk_limit, granule=chunk_granule(self.page_size, chunk_align)
+        )
+        return limit if limit and limit > 0 else None
 
     def reserve(
         self,
@@ -659,6 +783,11 @@ class SWAPrefillBudget(PrefillBudget):
         self.block_unschedulable = False
         if not self._future_fits(total_tokens, state_slots, decode_projection):
             return False, None
+        chunk_limit = self._activation_chunk_limit(
+            chunk_limit, granule=chunk_granule(self.page_size, chunk_align)
+        )
+        if chunk_limit is not None and chunk_limit <= 0:
+            return False, None
         prefix_tokens = input_tokens - extend_input_len
         if is_cp_sharded_padded():
             extend_input_len = get_cp_sharded_padded_allocation_tokens(
@@ -754,6 +883,11 @@ class SWAPrefillBudget(PrefillBudget):
     ) -> bool:
         # The window estimate reads the limit only through min(extend, limit),
         # and the extend is already cut to the admitted limit: keep ``chunk_limit``.
+        limit = self._activation_chunk_limit(
+            admitted_chunk_limit if admitted_chunk_limit is not None else chunk_limit
+        )
+        if limit is not None and limit <= 0:
+            return False
         return (
             super().can_allocate_prefill(
                 paged_input=paged_input,
@@ -765,7 +899,7 @@ class SWAPrefillBudget(PrefillBudget):
             and self.swa_tokens(
                 extend_input_len,
                 max_new_tokens,
-                chunk_limit=chunk_limit,
+                chunk_limit=limit,
                 window_host_hit_lengths=window_host_hit_lengths,
             )
             <= self.remaining_window_tokens
@@ -1271,6 +1405,9 @@ class ChainPrefillBudget(PrefillBudget):
         self.unschedulable = False
         host_hits = dict(window_host_hit_lengths or {})
         granule = chunk_granule(self.page_size, chunk_align)
+        chunk_limit = self._activation_chunk_limit(chunk_limit, granule=granule)
+        if chunk_limit is not None and chunk_limit <= 0:
+            return False, None
         # Host-hit rows are charged page-ceiled with the extend, as the shape
         # check's ``paged_input`` charges them, so whatever is admitted passes it.
         host_rows = self.ceil_paged_tokens(
@@ -1449,6 +1586,11 @@ class ChainPrefillBudget(PrefillBudget):
         """The next chunk of the admitted chunked request ``req``: it needs only
         the rows it writes now. Without them it waits while others hold rows,
         else shrinks onto the truncation grid, so a lone request always finishes."""
+        chunk_limit = self._activation_chunk_limit(
+            chunk_limit, granule=chunk_granule(self.page_size, chunk_align)
+        )
+        if chunk_limit is None or chunk_limit <= 0:
+            return None
         candidate = min(extend_input_len, chunk_limit)
         fits = dict(
             chunk_limit=chunk_limit,
@@ -1484,15 +1626,16 @@ class ChainPrefillBudget(PrefillBudget):
     ) -> bool:
         """Whether the selected shape fits, priced at ``admitted_chunk_limit`` as
         admission priced it, with ``paged_input`` as the token sub-pool's charge."""
+        limit = self._activation_chunk_limit(
+            admitted_chunk_limit if admitted_chunk_limit is not None else chunk_limit
+        )
+        if limit is not None and limit <= 0:
+            return False
         return self._admits(
             self.request_demand(
                 extend_input_len,
                 max_new_tokens,
-                chunk_limit=(
-                    chunk_limit
-                    if admitted_chunk_limit is None
-                    else admitted_chunk_limit
-                ),
+                chunk_limit=limit,
                 host_hit_lengths=dict(window_host_hit_lengths or {}),
                 state_slots=state_slots,
                 request_rows=request_rows,

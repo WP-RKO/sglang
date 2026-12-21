@@ -598,6 +598,12 @@ class Envs:
     # ===================================================================
     SGLANG_DETECT_SLOW_RANK = EnvBool(False)
     SGLANG_DEBUG_MEMORY_POOL = EnvBool(False)
+    # Validate MTP seed top-k indices against the producer page table before gather.
+    SGLANG_DBG_MTP_SEED_CHECK = EnvBool(False)
+    # Check host page-envelope component bounds on every typed access (debug only).
+    SGLANG_DEBUG_HICACHE_PAGE_BOUNDS = EnvBool(False)
+    # Explicit kernel-config device-name override for tuned JSON lookup.
+    SGLANG_KERNEL_CONFIG_DEVICE_NAME = EnvStr("")
     SGLANG_VALIDATE_MAMBA_REPLAY_STATE_INDICES = EnvBool(False)
     SGLANG_GDN_DECODE_FUSION_LOG_LAYER_HITS = EnvBool(False)
     SGLANG_GDN_DECODE_FUSION_VERIFY_REAL_TENSORS = EnvBool(False)

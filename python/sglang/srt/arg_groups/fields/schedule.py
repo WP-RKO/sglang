@@ -82,6 +82,10 @@ class Schedule(msgspec.Struct):
         Optional[int],
         "The maximum number of tokens in a chunk for the chunked prefill. Setting this to -1 means disabling chunked prefill.",
     ] = None
+    moe_activation_safety_margin: A[
+        float,
+        "MoE activation scratch bytes per token are multiplied by this safety margin when capping a prefill chunk by free device memory. Applies only to models that register a W4AFP8 activation footprint; 0 disables the cap. Default 3.0.",
+    ] = 3.0
     prefill_decode_interval: A[
         Optional[int],
         Arg(

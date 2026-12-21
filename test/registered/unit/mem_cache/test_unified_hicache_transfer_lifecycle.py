@@ -24,6 +24,7 @@ HiCache transfer events come from a stand-in device the test can hold in flight.
 
 import atexit
 import contextlib
+import threading
 import unittest
 from array import array
 from types import SimpleNamespace
@@ -547,6 +548,94 @@ class TestAllocationAndTransferOrder(_ConfigCase):
             got = rows.read(ids)
             self.assertTrue(torch.equal(got[0], expected[0]))
             self.assertTrue(torch.equal(got[1], expected[1]))
+
+
+class TestHiCachePageBoundsDebugCheck(unittest.TestCase):
+    def test_debug_check_rejects_out_of_bounds_pages(self):
+        with mock.patch(
+            "sglang.srt.mem_cache.pool_host.unified.envs.SGLANG_DEBUG_HICACHE_PAGE_BOUNDS.get",
+            return_value=True,
+        ):
+            from sglang.srt.mem_cache.pool_host.unified import (
+                _debug_check_page_bounds,
+            )
+
+            _debug_check_page_bounds(torch.tensor([0, 2]), 3, "test")
+            with self.assertRaises(IndexError):
+                _debug_check_page_bounds(torch.tensor([3]), 3, "test")
+            with self.assertRaises(IndexError):
+                _debug_check_page_bounds(torch.tensor([-1]), 3, "test")
+
+
+class TestHostPageReuseWaitsForTransfer(unittest.TestCase):
+    """A freed host page cannot be handed out while its transfer is in flight."""
+
+    class _Event:
+        def __init__(self):
+            self.query_completed = False
+            self.synchronize_calls = 0
+
+        def query(self) -> bool:
+            return self.query_completed
+
+        def synchronize(self) -> None:
+            self.synchronize_calls += 1
+            self.query_completed = True
+
+    def _ledger(self):
+        ledger = object.__new__(host_backing._SharedPageEnvelopeHostBacking)
+        ledger.lock = threading.RLock()
+        ledger._layout_condition = threading.Condition(ledger.lock)
+        ledger._layout_users = 0
+        ledger._layout_lease_state = (
+            host_backing._SharedPageEnvelopeHostBacking._LayoutLeaseState()
+        )
+        ledger._compacting = False
+        ledger._pending_transfer_events = {}
+        ledger._peer_write_gate = None
+        ledger._users = {"full"}
+        ledger._destroyed = False
+        ledger.sides = {
+            "full": host_backing._SharedPageEnvelopeHostBacking._Side(
+                page_size=1, page_bytes=8, page_num=4, grow_direction="up"
+            )
+        }
+        ledger.raw = torch.zeros((32,), dtype=torch.uint8)
+        ledger._allocatable_bytes = 32
+        ledger.pin_memory = False
+        return ledger
+
+    def test_alloc_many_drains_pending_transfer_before_reusing_page(self):
+        ledger = self._ledger()
+        first = ledger.alloc("full", 1)
+        self.assertEqual(first.tolist(), [0])
+        ledger.free("full", first)
+
+        event = self._Event()
+        ledger.acquire_layout()
+        ledger.release_layout(finish_event=event, transfer_key=("direct", 0))
+        self.assertEqual(event.synchronize_calls, 0)
+
+        second = ledger.alloc("full", 1)
+        self.assertIsNotNone(second)
+        self.assertEqual(second.tolist(), [0])
+        self.assertEqual(event.synchronize_calls, 1)
+        self.assertEqual(ledger._pending_transfer_events, {})
+
+    def test_alloc_many_skips_synchronize_for_completed_transfer(self):
+        ledger = self._ledger()
+        first = ledger.alloc("full", 1)
+        ledger.free("full", first)
+
+        event = self._Event()
+        event.query_completed = True
+        ledger.acquire_layout()
+        ledger.release_layout(finish_event=event, transfer_key=("direct", 0))
+
+        second = ledger.alloc("full", 1)
+        self.assertEqual(second.tolist(), [0])
+        self.assertEqual(event.synchronize_calls, 0)
+        self.assertEqual(ledger._pending_transfer_events, {})
 
 
 class _UnifiedHiCacheCase(_ConfigCase):

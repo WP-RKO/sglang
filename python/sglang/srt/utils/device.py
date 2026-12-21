@@ -105,6 +105,7 @@ __all__ = [
     "get_mtgpu_memory_capacity",
     "get_device_memory_capacity",
     "get_device_name",
+    "get_kernel_config_device_names",
     "is_mnnvl_fabric_device",
     "is_fi_a2a_supported",
     "is_habana_available",
@@ -1244,6 +1245,37 @@ def get_device_name(device_id: int = 0) -> str:
 
     if hasattr(torch, "npu") and torch.npu.is_available():
         return torch.npu.get_device_name(device_id)
+
+
+# Tuned kernel configs are named after the nvidia-smi device string with spaces
+# replaced by underscores. Variant SKUs (for example H20-3e) share the tuning
+# family of their base SKU, so lookups try the native name first and then these
+# siblings. Keys are upper-cased normalized names.
+_KERNEL_CONFIG_DEVICE_ALIASES = {
+    "NVIDIA_H20-3E": ("NVIDIA_H20",),
+}
+
+
+def get_kernel_config_device_names(device_id: int = 0) -> List[str]:
+    """Candidate device_name tokens for tuned kernel JSON lookup, in order.
+
+    ``SGLANG_KERNEL_CONFIG_DEVICE_NAME`` overrides the native device name when
+    a deployment wants to pin configs explicitly. Otherwise the native name is
+    tried first, followed by known sibling-SKU aliases.
+    """
+    override = envs.SGLANG_KERNEL_CONFIG_DEVICE_NAME.get()
+    if override:
+        normalized = override.strip().replace(" ", "_")
+        if normalized:
+            return [normalized]
+    native = (get_device_name(device_id) or "").strip().replace(" ", "_")
+    if not native:
+        return []
+    candidates = [native]
+    for alias in _KERNEL_CONFIG_DEVICE_ALIASES.get(native.upper(), ()):
+        if alias not in candidates:
+            candidates.append(alias)
+    return candidates
 
 
 @lru_cache(maxsize=1)

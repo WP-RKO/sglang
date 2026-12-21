@@ -35,8 +35,24 @@ export PATH="${cargo_home}/bin:${PATH}"
 
 installed_rustup=0
 if ! command -v rustup >/dev/null 2>&1; then
-    curl --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 -sSf https://sh.rustup.rs \
-        | sh -s -- -y --no-modify-path --profile minimal --default-toolchain none
+    rustup_init_url="${RUSTUP_INIT_URL:-}"
+    if [ -z "${rustup_init_url}" ] && [ -n "${RUSTUP_DIST_SERVER:-}" ]; then
+        case "$(uname -m)" in
+            x86_64) rustup_arch=x86_64-unknown-linux-gnu ;;
+            aarch64|arm64) rustup_arch=aarch64-unknown-linux-gnu ;;
+            *) echo "unsupported architecture for rustup: $(uname -m)" >&2; exit 1 ;;
+        esac
+        rustup_init_url="${RUSTUP_DIST_SERVER%/}/rustup/dist/${rustup_arch}/rustup-init"
+    fi
+    if [ -n "${rustup_init_url}" ]; then
+        curl --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 -fsSL -o /tmp/rustup-init "${rustup_init_url}"
+        chmod +x /tmp/rustup-init
+        /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain none
+        rm -f /tmp/rustup-init
+    else
+        curl --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --no-modify-path --profile minimal --default-toolchain none
+    fi
     installed_rustup=1
 fi
 

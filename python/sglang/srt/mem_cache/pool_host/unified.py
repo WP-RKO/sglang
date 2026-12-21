@@ -5,6 +5,7 @@ from contextlib import contextmanager
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.device_pool_info import MHABufferInfo, PageEnvelopeBufferInfo
 from sglang.srt.mem_cache.kv.memory.host_backing import _SharedPageEnvelopeHostBacking
 from sglang.srt.mem_cache.pool_host._kvcacheio import require_kvcacheio_ops
@@ -22,6 +23,21 @@ elif _is_xpu:
         transfer_kv_direct,
         transfer_kv_per_layer_mla,
     )
+
+
+def _debug_check_page_bounds(
+    pages: torch.Tensor, capacity: int, what: str
+) -> None:
+    if pages.numel() == 0:
+        return
+    flat = pages.reshape(-1)
+    lo = int(flat.min().item())
+    hi = int(flat.max().item())
+    if lo < 0 or hi >= capacity:
+        raise IndexError(
+            f"HiCache page envelope out of bounds for {what}: "
+            f"pages=[{lo}, {hi}], capacity={capacity}"
+        )
 
 
 def _capture_page_envelope(device_pool) -> PageEnvelopeBufferInfo:
@@ -344,6 +360,9 @@ class UnifiedPageEnvelopeHostPool(HostKVCache):
     ) -> None:
         if io_backend not in {"kernel", "direct"}:
             raise ValueError(f"Unsupported io_backend: {io_backend}")
+        if envs.SGLANG_DEBUG_HICACHE_PAGE_BOUNDS.get():
+            _debug_check_page_bounds(src_pages, src.shape[0], "source")
+            _debug_check_page_bounds(dst_pages, dst.shape[0], "destination")
         if self._device_page_buffer.device.type == "cpu":
             dst.index_copy_(0, dst_pages, src.index_select(0, src_pages))
             return
@@ -476,8 +495,21 @@ class UnifiedPageEnvelopeHostPool(HostKVCache):
         )
 
     def get_data_page(self, index, flat: bool = True) -> torch.Tensor:
+        index = int(index)
+        if envs.SGLANG_DEBUG_HICACHE_PAGE_BOUNDS.get() and not (
+            0 <= index < self.size
+        ):
+            raise IndexError(
+                f"HiCache page envelope logical token index out of bounds: "
+                f"index={index}, size={self.size}"
+            )
         with self._shared_backing.layout_lease():
-            physical = self._shared_backing.translate_index(self.pool_label, int(index))
+            physical = self._shared_backing.translate_index(self.pool_label, index)
+            if envs.SGLANG_DEBUG_HICACHE_PAGE_BOUNDS.get():
+                page_id = physical // self.page_size
+                _debug_check_page_bounds(
+                    torch.tensor([page_id]), self.page_num, "data page"
+                )
             page = self._host_page_buffer_view[physical // self.page_size]
             return page.flatten() if flat else page.view(1, self.item_bytes)
 
@@ -497,14 +529,34 @@ class UnifiedPageEnvelopeHostPool(HostKVCache):
         return self.item_bytes
 
     def set_from_flat_data_page(self, index: int, data_page: torch.Tensor) -> None:
+        index = int(index)
+        if envs.SGLANG_DEBUG_HICACHE_PAGE_BOUNDS.get() and not (
+            0 <= index < self.size
+        ):
+            raise IndexError(
+                f"HiCache page envelope logical token index out of bounds: "
+                f"index={index}, size={self.size}"
+            )
         with self._shared_backing.layout_lease():
-            physical = self._shared_backing.translate_index(self.pool_label, int(index))
+            physical = self._shared_backing.translate_index(self.pool_label, index)
+            if envs.SGLANG_DEBUG_HICACHE_PAGE_BOUNDS.get():
+                page_id = physical // self.page_size
+                _debug_check_page_bounds(
+                    torch.tensor([page_id]), self.page_num, "data page"
+                )
             page = data_page.view(self.dtype).reshape(self.item_bytes)
             self._host_page_buffer_view[physical // self.page_size].copy_(page)
 
     def get_page_buffer_meta(self, indices):
+        if envs.SGLANG_DEBUG_HICACHE_PAGE_BOUNDS.get():
+            _debug_check_page_bounds(
+                indices, self.page_num * self.page_size, "logical page meta"
+            )
         physical = self._shared_backing.translate_indices(self.pool_label, indices)
-        pages = self._to_page_indices(physical).tolist()
+        pages = self._to_page_indices(physical)
+        if envs.SGLANG_DEBUG_HICACHE_PAGE_BOUNDS.get():
+            _debug_check_page_bounds(pages, self.page_num, "physical page meta")
+        pages = pages.tolist()
         base_ptr = self._host_page_buffer_view.data_ptr()
         ptrs = [base_ptr + int(page) * self.item_bytes for page in pages]
         return ptrs, [self.item_bytes] * len(ptrs)

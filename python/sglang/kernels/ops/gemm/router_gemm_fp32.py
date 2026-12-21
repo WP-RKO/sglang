@@ -33,7 +33,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.gemm.tlx_router_gemm import router_gemm as tlx_router_gemm
-from sglang.srt.utils import get_device_name, log_info_on_rank0
+from sglang.srt.utils import get_kernel_config_device_names, log_info_on_rank0
 
 logger = logging.getLogger(__name__)
 
@@ -368,12 +368,25 @@ def _router_reduce(
 @lru_cache
 def get_router_gemm_fp32_configs(N: int, K: int) -> Optional[Dict[int, Dict[str, int]]]:
     """Tuned ``router_gemm_tuned`` configs for a [K, N] FP32 router weight on this device, keyed by M."""
-    device_name = get_device_name().replace(" ", "_")
-    json_file_name = f"N={N},K={K},device_name={device_name},dtype=bf16_fp32.json"
-    config_file_path = os.path.join(
-        os.path.dirname(os.path.realpath(__file__)), "configs", json_file_name
-    )
-    if not os.path.exists(config_file_path):
+    config_dir = os.path.join(os.path.dirname(os.path.realpath(__file__)), "configs")
+    device_names = get_kernel_config_device_names()
+    config_file_path = None
+    for device_name in device_names:
+        candidate_path = os.path.join(
+            config_dir,
+            f"N={N},K={K},device_name={device_name},dtype=bf16_fp32.json",
+        )
+        if os.path.exists(candidate_path):
+            config_file_path = candidate_path
+            if device_name != device_names[0]:
+                logger.info(
+                    "Matched FP32 router GEMM config for native device %s via alias %s: %s",
+                    device_names[0],
+                    device_name,
+                    candidate_path,
+                )
+            break
+    if config_file_path is None:
         return None
     with open(config_file_path) as f:
         log_info_on_rank0(

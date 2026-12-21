@@ -202,6 +202,91 @@ class TestHiCacheMambaSlotSideStates(CustomTestCase):
         with self.assertRaises(ValueError):
             host.set_from_flat_data_page(0, short)
 
+    def test_page_buffer_meta_emits_side_state_components(self):
+        host, _ = _make_pools(True)
+        ptrs, sizes = host.get_page_buffer_meta(torch.tensor([1]))
+        temporal_size = (
+            host.page_size
+            * host.num_mamba_layers
+            * host.temporal_dtype.itemsize
+            * host.temporal_state_elem_size
+        )
+        conv_size = (
+            host.page_size
+            * host.num_mamba_layers
+            * host.conv_dtype.itemsize
+            * host.conv_state_elem_sizes[0]
+        )
+        side_sizes = [
+            host.page_size * buf[0].numel() * buf.element_size()
+            for buf in host.slot_state_buffers
+        ]
+        self.assertEqual(sizes, [temporal_size, conv_size, *side_sizes])
+        self.assertEqual(len(ptrs), len(sizes))
+        for buf, ptr, size in zip(
+            host.slot_state_buffers, ptrs[-2:], side_sizes, strict=True
+        ):
+            row_bytes = buf[0].numel() * buf.element_size()
+            self.assertEqual(ptr, buf.data_ptr() + row_bytes)
+            self.assertEqual(size, host.page_size * row_bytes)
+
+    def test_storage_component_keys_include_versioned_side_states(self):
+        from sglang.srt.mem_cache.hicache_storage import PoolName
+        from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
+            MooncakeStore,
+        )
+        from sglang.srt.mem_cache.storage.npu_memcache.npu_memcache_store import (
+            NpuMemcacheStore,
+        )
+        from sglang.srt.mem_cache.storage.umbp.umbp_store import UMBPStore
+
+        transfer = SimpleNamespace(name=PoolName.MAMBA)
+        host, _ = _make_pools(True)
+        expected = [
+            "p_0_temporal_s1",
+            "p_0_conv_0_s1",
+            "p_0_side_0_s1",
+            "p_0_side_1_s1",
+        ]
+
+        mooncake = MooncakeStore.__new__(MooncakeStore)
+        mooncake.unified_suffixes = None
+        mooncake.registered_pools = {PoolName.MAMBA: host}
+        mooncake.mha_suffix = "0"
+        mooncake.mla_suffix = "0"
+        mooncake.pool_suffixes = {}
+        self.assertEqual(
+            mooncake._get_hybrid_page_component_keys(["p"], transfer),
+            (expected, len(expected)),
+        )
+
+        umbp = UMBPStore.__new__(UMBPStore)
+        umbp.registered_pools = {PoolName.MAMBA: host}
+        umbp.kv_rank_suffix = "0"
+        umbp.mha_suffix = "0"
+        umbp.config_prefix = None
+        umbp.is_mla_backend = False
+        self.assertEqual(
+            umbp._get_hybrid_page_component_keys(["p"], transfer),
+            (expected, len(expected)),
+        )
+
+        npu = NpuMemcacheStore.__new__(NpuMemcacheStore)
+        npu.registered_pools = {PoolName.MAMBA: host}
+        npu.mha_suffix = "0"
+        npu.mla_suffix = "0"
+        self.assertEqual(
+            npu._get_hybrid_page_component_keys(["p"], transfer),
+            (expected, len(expected)),
+        )
+
+        host_without_side, _ = _make_pools(False)
+        mooncake.registered_pools = {PoolName.MAMBA: host_without_side}
+        self.assertEqual(
+            mooncake._get_hybrid_page_component_keys(["p"], transfer),
+            (["p_0_temporal", "p_0_conv_0"], 2),
+        )
+
 
 class TestSlotStateTransferKernelRouting(CustomTestCase):
     def test_cpu_states_keep_the_blocking_copy(self):

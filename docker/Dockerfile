@@ -1,6 +1,7 @@
 # syntax=docker/dockerfile:1
 
 ARG ENABLE_SGL_NVIDIA_MEGA=1
+ARG CUDA_IMAGE=nvidia/cuda
 
 # MSA has no versioned release yet; pin a commit with the multi-head q8kv4 indexer,
 # strided cache views, and the SGLang monokernel plugin.
@@ -14,7 +15,7 @@ ARG EFA_INSTALLER_SHA256=83993044fa4df3dc2f8b5c2f7051d61b9689441be023a2c92ea51d3
 
 FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv
 
-FROM nvidia/cuda:${CUDA_VERSION}-cudnn-devel-ubuntu24.04 AS base
+FROM ${CUDA_IMAGE}:${CUDA_VERSION}-cudnn-devel-ubuntu24.04 AS base
 
 ARG TARGETARCH
 ARG BUILD_TYPE=all
@@ -25,8 +26,12 @@ ARG USE_LATEST_SGLANG=0
 ARG GDRCOPY_VERSION=2.5.1
 ARG SGL_NCCL_VERSION=2.31.2
 ARG PIP_DEFAULT_INDEX
+ARG PIP_TRUSTED_HOST
 ARG UBUNTU_MIRROR
 ARG GITHUB_ARTIFACTORY=github.com
+ARG RUSTUP_DIST_SERVER=https://static.rust-lang.org
+ARG RUSTUP_UPDATE_ROOT=https://static.rust-lang.org/rustup
+ARG CRATES_MIRROR
 ARG INSTALL_FLASHINFER_JIT_CACHE=0
 ARG FLASHINFER_VERSION=0.7.8
 ARG MOONCAKE_VERSION=0.3.14
@@ -35,17 +40,22 @@ ARG MSCCLPP_VERSION=sglang-v0.10.4
 ENV DEBIAN_FRONTEND=noninteractive \
     CUDA_HOME=/usr/local/cuda \
     GDRCOPY_HOME=/usr/src/gdrdrv-${GDRCOPY_VERSION}/ \
-    FLASHINFER_VERSION=${FLASHINFER_VERSION}
+    FLASHINFER_VERSION=${FLASHINFER_VERSION} \
+    RUSTUP_DIST_SERVER=${RUSTUP_DIST_SERVER} \
+    RUSTUP_UPDATE_ROOT=${RUSTUP_UPDATE_ROOT}
 
 # Add GKE default lib and bin locations
 ENV PATH="${PATH}:/usr/local/nvidia/bin" \
     LD_LIBRARY_PATH="${LD_LIBRARY_PATH}:/usr/local/nvidia/lib:/usr/local/nvidia/lib64"
 
-# Replace Ubuntu sources if specified
-RUN if [ -n "$UBUNTU_MIRROR" ]; then \
-    sed -i "s|http://.*archive.ubuntu.com|$UBUNTU_MIRROR|g" /etc/apt/sources.list && \
-    sed -i "s|http://.*security.ubuntu.com|$UBUNTU_MIRROR|g" /etc/apt/sources.list; \
-fi
+# Replace Ubuntu sources if specified. Ubuntu 24.04 uses deb822 sources too.
+RUN rm -f /etc/apt/sources.list.d/nvidia-devtools.list; \
+    if [ -n "$UBUNTU_MIRROR" ]; then \
+        for f in /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources; do \
+            [ -f "$f" ] || continue; \
+            sed -i "s|http://[^ ]*archive.ubuntu.com|$UBUNTU_MIRROR|g; s|http://[^ ]*security.ubuntu.com|$UBUNTU_MIRROR|g; s|https://[^ ]*archive.ubuntu.com|$UBUNTU_MIRROR|g; s|https://[^ ]*security.ubuntu.com|$UBUNTU_MIRROR|g" "$f"; \
+        done; \
+    fi
 
 # create virtual env for sglang to avoid conflict with system python packages
 ARG PYTHON_VERSION
@@ -145,7 +155,16 @@ RUN --mount=type=cache,target=/var/cache/apt,id=base-apt \
 
 # Replace pip global cache if specified
 RUN if [ -n "${PIP_DEFAULT_INDEX}" ]; then \
-    python3 -m pip config set global.index-url ${PIP_DEFAULT_INDEX}; \
+    python3 -m pip config set global.index-url "${PIP_DEFAULT_INDEX}"; \
+    if [ -n "${PIP_TRUSTED_HOST}" ]; then \
+        python3 -m pip config set global.trusted-host "${PIP_TRUSTED_HOST}"; \
+    fi; \
+fi
+
+# Optional crates.io mirror for Rust extension builds on isolated networks.
+RUN if [ -n "${CRATES_MIRROR}" ]; then \
+    mkdir -p /root/.cargo; \
+    printf '[source.crates-io]\nreplace-with = "mirror"\n[source.mirror]\nregistry = "%s"\n' "${CRATES_MIRROR}" > /root/.cargo/config.toml; \
 fi
 
 # GDRCopy installation
@@ -201,8 +220,16 @@ WORKDIR /sgl-workspace
 # Rust toolchain for setuptools-rust extensions (sglang-mm, sglang-server).
 # Requires >= 1.85 (edition 2024). Inherited by framework via FROM torch_deps.
 ENV PATH="/root/.cargo/bin:${PATH}"
-RUN curl --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 -sSf https://sh.rustup.rs \
-        | sh -s -- -y --no-modify-path --profile minimal \
+RUN case "$(uname -m)" in \
+        x86_64) RUSTUP_ARCH=x86_64-unknown-linux-gnu ;; \
+        aarch64|arm64) RUSTUP_ARCH=aarch64-unknown-linux-gnu ;; \
+        *) echo "Unsupported architecture for rustup: $(uname -m)" && exit 1 ;; \
+    esac \
+    && curl --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 -fsSL \
+        -o /tmp/rustup-init "${RUSTUP_DIST_SERVER%/}/rustup/dist/${RUSTUP_ARCH}/rustup-init" \
+    && chmod +x /tmp/rustup-init \
+    && /tmp/rustup-init -y --no-modify-path --profile minimal \
+    && rm -f /tmp/rustup-init \
     && rustc --version && cargo --version
 
 # Install sgl-kernel (from pre-built wheel)
@@ -281,10 +308,16 @@ WORKDIR /build
 # (a source zip archive would not build).
 RUN mkdir -p /wheels && \
     if [ "$(uname -m)" = "x86_64" ]; then \
-        git clone https://github.com/Tencent/hpc-ops.git && \
-        cd hpc-ops && \
-        git checkout ${HPC_OPS_COMMIT} && \
-        python3 setup.py bdist_wheel -d /wheels; \
+        for attempt in 1 2 3 4 5; do \
+            rm -rf hpc-ops; \
+            git clone https://${GITHUB_ARTIFACTORY}/Tencent/hpc-ops.git && break; \
+            echo "hpc-ops clone failed (attempt ${attempt}/5), retrying..."; \
+            sleep $((attempt * 5)); \
+            [ "${attempt}" = "5" ] && exit 1; \
+        done \
+        && cd hpc-ops \
+        && git checkout ${HPC_OPS_COMMIT} \
+        && python3 setup.py bdist_wheel -d /wheels; \
     fi
 
 ########################################################
@@ -400,6 +433,9 @@ COPY rust /build/rust
 
 RUN bash /build/sgl-router/scripts/build.sh /build/sgl-router-bin
 
+FROM scratch AS router_bin
+COPY --from=router_builder /build/sgl-router-bin /sgl-router-bin
+
 ########################################################
 ########## Final Framework Image ######################
 ########################################################
@@ -461,7 +497,8 @@ COPY --from=devtools_builder /root/.oh-my-zsh /root/.oh-my-zsh
 
 # Install dev apt packages (need to re-run since we're in a different stage)
 RUN --mount=type=cache,target=/var/cache/apt,id=framework-apt \
-    apt-get update && apt-get install -y --no-install-recommends \
+    rm -f /etc/apt/sources.list.d/nvidia-devtools.list \
+    && apt-get update && apt-get install -y --no-install-recommends \
     gdb \
     ninja-build \
     vim \
@@ -496,6 +533,7 @@ RUN --mount=type=cache,target=/var/cache/apt,id=framework-apt \
     && apt-key adv --fetch-keys http://developer.download.nvidia.com/compute/cuda/repos/ubuntu1804/$(if [ "$(uname -m)" = "aarch64" ]; then echo "arm64"; else echo "x86_64"; fi)/7fa2af80.pub \
     && apt update -y \
     && apt install -y --no-install-recommends nsight-systems-cli \
+    && rm -f /etc/apt/sources.list.d/nvidia-devtools.list \
     && rm -rf /var/lib/apt/lists/*
 
 # =============================================================================
@@ -508,7 +546,13 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 # Install MSCCL++ Python dependencies and package (builds extension via CMake through uv)
 RUN --mount=type=cache,target=/root/.cache/uv \
-    git clone --depth=1 --branch ${MSCCLPP_VERSION} https://${GITHUB_ARTIFACTORY}/microsoft/mscclpp.git /tmp/mscclpp \
+    for attempt in 1 2 3 4 5; do \
+        rm -rf /tmp/mscclpp; \
+        git clone --depth=1 --branch ${MSCCLPP_VERSION} https://${GITHUB_ARTIFACTORY}/microsoft/mscclpp.git /tmp/mscclpp && break; \
+        echo "mscclpp clone failed (attempt ${attempt}/5), retrying..."; \
+        sleep $((attempt * 5)); \
+        [ "${attempt}" = "5" ] && exit 1; \
+    done \
     && case "${CUDA_VERSION}" in \
            13.*) \
                CMAKE_ARGS="-DMSCCLPP_BYPASS_GPU_CHECK=ON -DMSCCLPP_USE_CUDA=ON -DMSCCLPP_GPU_ARCHS=80,90,100,100a,103,103a" \
@@ -784,7 +828,7 @@ LABEL org.opencontainers.image.source="https://github.com/sgl-project/sglang" \
 # - Ready-to-run inference server environment
 #
 # Note: Uses devel base for complete NVCC toolchain required by DeepGEMM JIT
-FROM nvidia/cuda:${CUDA_VERSION}-cudnn-devel-ubuntu24.04 AS runtime
+FROM ${CUDA_IMAGE}:${CUDA_VERSION}-cudnn-devel-ubuntu24.04 AS runtime
 
 ARG CUDA_VERSION
 ARG TARGETARCH

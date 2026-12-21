@@ -532,10 +532,23 @@ class _SharedPageEnvelopeHostBacking:
         result = self.alloc_many(((name, need_size),))
         return None if result is None else result[0]
 
+    def _synchronize_pending_transfers_locked(self) -> None:
+        self._prune_completed_transfer_events_locked()
+        if not self._pending_transfer_events:
+            return
+        events = list(self._pending_transfer_events.values())
+        self._pending_transfer_events = {}
+        for event in events:
+            event.synchronize()
+
     def alloc_many(
         self, requests: Sequence[tuple[str, int]]
     ) -> list[torch.Tensor] | None:
         with self.lock:
+            # free() returns physical pages immediately, while a preceding
+            # device<->host transfer may still be writing them. Drain pending
+            # transfer events before any physical page can be handed out again.
+            self._synchronize_pending_transfers_locked()
             request_page_counts, page_counts = self._request_page_counts(requests)
             if not self._can_reserve_without_compaction(page_counts):
                 if not self._can_fit_packed(page_counts):

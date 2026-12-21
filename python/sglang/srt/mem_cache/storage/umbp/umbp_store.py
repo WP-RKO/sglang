@@ -1435,9 +1435,13 @@ class UMBPStore(HiCacheStorage):
         components = getattr(host_pool, "components", None)
         if pool_name == PoolName.MAMBA:
             conv_num = len(getattr(host_pool, "conv_buffer", None) or [])
+            side_num = len(getattr(host_pool, "slot_state_buffers", None) or ())
             suffixes = [f"_{mha_suffix}_conv_{i}" for i in range(conv_num)]
             if getattr(host_pool, "temporal_state_elem_size", 1) > 0:
                 suffixes = [f"_{mha_suffix}_temporal"] + suffixes
+            suffixes += [f"_{mha_suffix}_side_{i}" for i in range(side_num)]
+            if side_num:
+                suffixes = [f"{suffix}_s1" for suffix in suffixes]
         elif components is not None and len(components) == 1:
             suffixes = [f"_{kv_rank_suffix}_{pool_name}"]
         elif components is not None and len(components) == 2:

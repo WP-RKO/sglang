@@ -1408,9 +1408,15 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             # object (mooncake rejects 0-size puts). get_page_buffer_meta drops
             # its temporal pointer under the same condition to stay aligned.
             conv_num = len(getattr(host_pool, "conv_buffer", None) or [])
+            side_num = len(getattr(host_pool, "slot_state_buffers", None) or ())
             suffixes = [f"_{self.mha_suffix}_conv_{i}" for i in range(conv_num)]
             if getattr(host_pool, "temporal_state_elem_size", 1) > 0:
                 suffixes = [f"_{self.mha_suffix}_temporal"] + suffixes
+            suffixes += [f"_{self.mha_suffix}_side_{i}" for i in range(side_num)]
+            if side_num:
+                # A page with side states has a different payload shape than
+                # one without; keep old half-written pages from being restored.
+                suffixes = [f"{suffix}_s1" for suffix in suffixes]
         elif pool_name == PoolName.DRAFT:
             # Draft pool's MLA/MHA layout is independent from the target
             # (e.g. EAGLE-MHA draft on top of an MLA target), so pick the

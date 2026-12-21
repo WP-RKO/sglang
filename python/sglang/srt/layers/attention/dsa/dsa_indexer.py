@@ -2885,6 +2885,15 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
         if out_cache_loc is None:
             out_cache_loc = forward_batch.out_cache_loc
+        # BCG prefill replay hands over a bucket-sized static out_cache_loc while
+        # the indexer K carries only live rows; the padded rows sit at the tail.
+        # Slice them off to match the fused kernel's shape contract, mirroring
+        # cp_live_store_rows. DCP-widened slot values are left untouched.
+        if (
+            out_cache_loc is not None
+            and out_cache_loc.shape[0] > key.shape[0]
+        ):
+            out_cache_loc = out_cache_loc[: key.shape[0]]
 
         pool = get_token_to_kv_pool()
         if hasattr(pool, "invalidate_index_buffer_for_layer"):
@@ -2955,7 +2964,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             page_size = pool.index_page_size
             buf = pool.get_index_k_with_scale_buffer(layer_id=layer_id)
             kv_cache = buf.view(-1, page_size, 132).view(fp8_dtype)
-            out_loc = forward_batch.out_cache_loc
+            out_loc = out_cache_loc
             if dcp_size > 1:
                 out_loc = dsa_indexer_hip.dcp_local_store_loc(
                     forward_batch, layer_id, out_loc, dcp_size, dcp_rank

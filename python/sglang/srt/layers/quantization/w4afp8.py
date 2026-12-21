@@ -108,6 +108,58 @@ class W4AFp8Config(QuantizationConfig):
         return []
 
 
+def cutlass_w4a8_moe_activation_bytes_per_token(
+    *,
+    hidden_size: int,
+    intermediate_size_per_partition: int,
+    top_k: int,
+) -> int:
+    """Peak scratch bytes per prefill token allocated by cutlass_w4a8_moe.
+
+    The regular kernel allocates gateup_input (fp8, K per routed row), c1
+    (bf16, 2N), intermediate_q (fp8, N), c2 (bf16, K), two int32 routing maps,
+    and a bf16 output (K per model token).
+    """
+    k = int(hidden_size)
+    n = int(intermediate_size_per_partition)
+    topk = int(top_k)
+    routed_bytes_per_row = k + (2 * n) * 2 + n + k * 2 + 8
+    return topk * routed_bytes_per_row + k * 2
+
+
+def _register_cutlass_w4a8_activation_budget(
+    layer: torch.nn.Module, moe_runner_config: "MoeRunnerConfig"
+) -> None:
+    from sglang.srt.mem_cache.prefill_budget import (
+        register_moe_activation_bytes_per_token,
+    )
+
+    hidden_size = (
+        moe_runner_config.hidden_size
+        if moe_runner_config.hidden_size is not None
+        else getattr(layer, "hidden_size", None)
+    )
+    intermediate_size = (
+        moe_runner_config.intermediate_size_per_partition
+        if moe_runner_config.intermediate_size_per_partition is not None
+        else getattr(layer, "intermediate_size_per_partition", None)
+    )
+    top_k = (
+        moe_runner_config.top_k
+        if moe_runner_config.top_k is not None
+        else getattr(layer, "top_k", None)
+    )
+    if hidden_size is None or intermediate_size is None or top_k is None:
+        return
+    register_moe_activation_bytes_per_token(
+        cutlass_w4a8_moe_activation_bytes_per_token(
+            hidden_size=hidden_size,
+            intermediate_size_per_partition=intermediate_size,
+            top_k=top_k,
+        )
+    )
+
+
 def interleave_scales(scales: torch.Tensor) -> torch.Tensor:
     """Interleave scales in groups of 4 similar to TRT-LLM implementation."""
     s_shape = scales.shape
@@ -298,6 +350,7 @@ class W4AFp8MoEMethod(FusedMoEMethodBase):
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
     ):
         self.moe_runner_config = moe_runner_config
+        _register_cutlass_w4a8_activation_budget(layer, moe_runner_config)
 
     def apply(
         self,

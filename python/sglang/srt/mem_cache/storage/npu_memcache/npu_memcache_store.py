@@ -445,6 +445,7 @@ class NpuMemcacheStore(HiCacheStorage):
         elif name == PoolName.MAMBA:
             mamba_pool = getattr(self, "registered_pools", {}).get(PoolName.MAMBA)
             conv_num = len(getattr(mamba_pool, "conv_buffer", None) or [])
+            side_num = len(getattr(mamba_pool, "slot_state_buffers", None) or ())
             base_suffix = f"_{self.mha_suffix}"
             # Must stay aligned with MambaPoolHost.get_page_buffer_meta(): it
             # drops the temporal pointer when there is no SSM state, so the
@@ -452,6 +453,9 @@ class NpuMemcacheStore(HiCacheStorage):
             if getattr(mamba_pool, "temporal_state_elem_size", 1) > 0:
                 suffixes = [f"{base_suffix}_temporal"]
             suffixes += [f"{base_suffix}_conv_{i}" for i in range(conv_num)]
+            suffixes += [f"{base_suffix}_side_{i}" for i in range(side_num)]
+            if side_num:
+                suffixes = [f"{suffix}_s1" for suffix in suffixes]
         elif name == PoolName.DRAFT:
             # MHA draft KV: one k key + one v key per page, matching the
             # (k_ptr, v_ptr) order of get_page_buffer_meta.

@@ -8,7 +8,7 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.srt.utils import get_device_name
+from sglang.srt.utils import get_kernel_config_device_names
 
 logger = logging.getLogger(__name__)
 
@@ -124,13 +124,28 @@ def get_w8a8_block_int8_configs(
     """
 
     # First look up if an optimized configuration is available in the configs
-    # directory
-    device_name = get_device_name().replace(" ", "_")
-    json_file_name = f"N={N},K={K},device_name={device_name},dtype=int8_w8a8,block_shape=[{block_n}, {block_k}].json"
-
-    config_file_path = os.path.join(
-        os.path.dirname(os.path.realpath(__file__)), "configs", json_file_name
-    )
+    # directory. Try the native device name first, then sibling-SKU aliases.
+    config_dir = os.path.join(os.path.dirname(os.path.realpath(__file__)), "configs")
+    device_names = get_kernel_config_device_names()
+    config_file_path = None
+    for device_name in device_names:
+        candidate_path = os.path.join(
+            config_dir,
+            f"N={N},K={K},device_name={device_name},dtype=int8_w8a8,block_shape=[{block_n}, {block_k}].json",
+        )
+        if os.path.exists(candidate_path):
+            config_file_path = candidate_path
+            if device_name != device_names[0]:
+                logger.info(
+                    "Matched W8A8 Block INT8 config for native device %s via alias %s: %s",
+                    device_names[0],
+                    device_name,
+                    candidate_path,
+                )
+            break
+    if config_file_path is None:
+        json_file_name = f"N={N},K={K},device_name={device_names[0] if device_names else ''},dtype=int8_w8a8,block_shape=[{block_n}, {block_k}].json"
+        config_file_path = os.path.join(config_dir, json_file_name)
     if os.path.exists(config_file_path):
         with open(config_file_path) as f:
             logger.info(

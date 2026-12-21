@@ -1,0 +1,66 @@
+trigger:
+  branches:
+    include:
+      - main
+      - dev
+
+pr:
+  branches:
+    include:
+      - main
+      - dev
+
+parameters:
+  - name: agentPool
+    type: string
+    default: self-hosted
+  - name: buildEngine
+    type: string
+    default: docker
+    values:
+      - docker
+      - kaniko
+  - name: pushImages
+    type: boolean
+    default: false
+
+variables:
+  HARBOR_REGISTRY: ''
+  HARBOR_PROJECT: sglang
+  HARBOR_BASE_PROJECT: dockerhub
+  HARBOR_USER: ''
+  MOONCAKE_FORK_COMMIT: ''
+  MOONCAKE_FORK_WHEEL_URL: ''
+  CRATES_VENDOR_TAG: ''
+  CRATES_VENDOR_TAR_URL: ''
+  BUILD_ENGINE: ${{ parameters.buildEngine }}
+  DOCKER_BUILDKIT: '1'
+
+pool:
+  name: ${{ parameters.agentPool }}
+
+steps:
+  - checkout: self
+    clean: true
+
+  - bash: bash docker/ci/build.sh check
+    displayName: Check versions.env and Dockerfile parity
+
+  - ${{ if and(eq(parameters.pushImages, true), ne(variables['Build.Reason'], 'PullRequest')) }}:
+      - bash: bash docker/ci/build.sh all --push
+        displayName: Build and push L1/L2 images
+        env:
+          HARBOR_PASSWORD: $(HARBOR_PASSWORD)
+          MOONCAKE_FORK_COMMIT: $(MOONCAKE_FORK_COMMIT)
+          MOONCAKE_FORK_WHEEL_URL: $(MOONCAKE_FORK_WHEEL_URL)
+          CRATES_VENDOR_TAG: $(CRATES_VENDOR_TAG)
+          CRATES_VENDOR_TAR_URL: $(CRATES_VENDOR_TAR_URL)
+
+  - ${{ if not(and(eq(parameters.pushImages, true), ne(variables['Build.Reason'], 'PullRequest'))) }}:
+      - bash: bash docker/ci/build.sh all
+        displayName: Build L1/L2 images (local)
+        env:
+          MOONCAKE_FORK_COMMIT: $(MOONCAKE_FORK_COMMIT)
+          MOONCAKE_FORK_WHEEL_URL: $(MOONCAKE_FORK_WHEEL_URL)
+          CRATES_VENDOR_TAG: $(CRATES_VENDOR_TAG)
+          CRATES_VENDOR_TAR_URL: $(CRATES_VENDOR_TAR_URL)

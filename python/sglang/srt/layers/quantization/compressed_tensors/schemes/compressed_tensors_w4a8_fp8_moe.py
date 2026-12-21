@@ -17,7 +17,10 @@ from sglang.srt.layers.moe import MoeRunnerConfig
 from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     CompressedTensorsMoEScheme,
 )
-from sglang.srt.layers.quantization.w4afp8 import interleave_scales
+from sglang.srt.layers.quantization.w4afp8 import (
+    _register_cutlass_w4a8_activation_budget,
+    interleave_scales,
+)
 from sglang.srt.layers.utils.common import set_weight_attrs
 
 if TYPE_CHECKING:
@@ -237,6 +240,7 @@ class CompressedTensorsW4AFP8MoE(CompressedTensorsMoEScheme):
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
     ):
         self.moe_runner_config = moe_runner_config
+        _register_cutlass_w4a8_activation_budget(layer, moe_runner_config)
 
     def _init_cutlass_buffers(
         self,

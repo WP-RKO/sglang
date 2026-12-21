@@ -11,7 +11,13 @@ import triton
 from packaging.version import InvalidVersion, Version
 
 from sglang.srt.runtime_context import get_exec
-from sglang.srt.utils import get_device_name, is_gfx95_supported, is_hip, is_xpu
+from sglang.srt.utils import (
+    get_device_name,
+    get_kernel_config_device_names,
+    is_gfx95_supported,
+    is_hip,
+    is_xpu,
+)
 
 logger = logging.getLogger(__name__)
 _is_hip = is_hip()
@@ -43,8 +49,12 @@ def get_config_file_name(
     block_shape: Optional[int] = None,
     per_channel_quant: bool = False,
     down_moe: bool = False,
+    device_name: Optional[str] = None,
 ) -> str:
-    device_name = get_device_name().replace(" ", "_")
+    if device_name is None:
+        device_name = get_device_name().replace(" ", "_")
+    else:
+        device_name = device_name.replace(" ", "_")
     dtype_selector = "" if not dtype else f",dtype={dtype}"
     block_shape_selector = (
         "" if not block_shape or not all(block_shape) else f",block_shape={block_shape}"
@@ -80,15 +90,23 @@ def get_moe_configs(
         return None
 
     # First look up if an optimized configuration is available in the configs
-    # directory
-    json_file_name = get_config_file_name(
-        E,
-        N,
-        dtype,
-        [block_n, block_k],
-        per_channel_quant,
-        down_moe=down_moe,
-    )
+    # directory. Try the native device name first, then sibling-SKU aliases.
+    device_names = get_kernel_config_device_names()
+    if not device_names:
+        device_names = [get_device_name().replace(" ", "_")]
+    json_file_names = [
+        get_config_file_name(
+            E,
+            N,
+            dtype,
+            [block_n, block_k],
+            per_channel_quant,
+            down_moe=down_moe,
+            device_name=device_name,
+        )
+        for device_name in device_names
+    ]
+    json_file_name = json_file_names[0]
 
     # We found that using the fused_moe_kernel config from Triton 3.1.0 with Triton 3.2.0 results in negative performance gains,
     # so we also include the Triton version as a key for finding the fused_moe_kernel config to achieve the best performance.
@@ -98,12 +116,21 @@ def get_moe_configs(
 
     triton_version = triton.__version__
     version_dir = f"triton_{triton_version.replace('.', '_')}"
-    config_file_path = os.path.join(
-        config_dir,
-        "configs",
-        version_dir,
-        json_file_name,
-    )
+    config_file_path = os.path.join(config_dir, "configs", version_dir, json_file_name)
+    for device_name, candidate_name in zip(device_names, json_file_names):
+        candidate_path = os.path.join(
+            config_dir, "configs", version_dir, candidate_name
+        )
+        if os.path.exists(candidate_path):
+            config_file_path = candidate_path
+            if device_name != device_names[0]:
+                logger.info(
+                    "Matched MoE kernel config for native device %s via alias %s: %s",
+                    device_names[0],
+                    device_name,
+                    candidate_path,
+                )
+            break
     if os.path.exists(config_file_path):
         with open(config_file_path) as f:
             # Please note that although we find the config files, performance might still be suboptimal.
@@ -135,14 +162,23 @@ def get_moe_configs(
             available_versions.append((parsed_version, entry.name))
 
     for try_triton_version, directory in sorted(available_versions, reverse=True):
-        try_config_file_path = os.path.join(configs_root, directory, json_file_name)
-        if os.path.exists(try_config_file_path):
-            with open(try_config_file_path) as f:
-                logger.warning(
-                    f"Config file not found at {config_file_path}. Fallback to triton version {try_triton_version} and use MoE kernel config from {try_config_file_path}. Performance might be sub-optimal!",
-                )
-                # If a configuration has been found, return it
-                return {int(key): val for key, val in json.load(f).items()}
+        try_dir = os.path.join(configs_root, directory)
+        for device_name, candidate_name in zip(device_names, json_file_names):
+            try_config_file_path = os.path.join(try_dir, candidate_name)
+            if os.path.exists(try_config_file_path):
+                with open(try_config_file_path) as f:
+                    if device_name != device_names[0]:
+                        logger.info(
+                            "Matched MoE kernel config for native device %s via alias %s: %s",
+                            device_names[0],
+                            device_name,
+                            try_config_file_path,
+                        )
+                    logger.warning(
+                        f"Config file not found at {config_file_path}. Fallback to triton version {try_triton_version} and use MoE kernel config from {try_config_file_path}. Performance might be sub-optimal!",
+                    )
+                    # If a configuration has been found, return it
+                    return {int(key): val for key, val in json.load(f).items()}
 
     if down_moe:
         if not reuse_up_config:

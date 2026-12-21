@@ -519,6 +519,11 @@ class DSAMetadata:
     token_to_batch_idx: Optional[torch.Tensor] = None
     # Prefill CP (interleave): the rows are this rank's token shard.
     prefill_cp_sharded: bool = False
+    # CP-interleave stashes the full-batch producer coordinates before the
+    # page table / seqlens are filtered to this rank's requests, because the
+    # MTP seed publisher gathers in full-batch absolute token coordinates.
+    mtp_seed_page_table_flattened: Optional[torch.Tensor] = None
+    mtp_seed_indexer_seq_lens_cpu: Optional[torch.Tensor] = None
 
     pooled_index_kpool: int = 1
     pooled_cache_seqlens_int32: Optional[torch.Tensor] = None
@@ -1631,17 +1636,33 @@ class DeepseekSparseAttnBackend(
         # Prefill addresses concatenated logical KV, but fused draft decode
         # consumes allocator-local physical slots. Leave prefill's input intact.
         metadata = self.forward_metadata
-        page_table = metadata.page_table_1_flattened
+        page_table = metadata.mtp_seed_page_table_flattened
+        if page_table is None:
+            page_table = metadata.page_table_1_flattened
         if page_table is None:
             # Without a cached prefix attention does not need a flattened table.
             # Build it in the producer indexer's request order for seed export.
+            seq_lens_cpu = (
+                metadata.mtp_seed_indexer_seq_lens_cpu
+                if metadata.mtp_seed_indexer_seq_lens_cpu is not None
+                else metadata.indexer_seq_lens_cpu
+            )
             page_table = torch.cat(
                 [
                     metadata.page_table_1[i, :length]
-                    for i, length in enumerate(metadata.indexer_seq_lens_cpu.tolist())
+                    for i, length in enumerate(seq_lens_cpu.tolist())
                 ]
             )
         padding = topk_indices == -1
+        if envs.SGLANG_DBG_MTP_SEED_CHECK.get():
+            valid = topk_indices[~padding]
+            if valid.numel() > 0:
+                min_idx = int(valid.min().item())
+                max_idx = int(valid.max().item())
+                assert 0 <= min_idx and max_idx < page_table.shape[0], (
+                    f"MTP seed topk index out of range: [{min_idx}, {max_idx}], "
+                    f"page_table rows={page_table.shape[0]}"
+                )
         # index_select rejects invalid indices. Replace only the padding sentinel
         # for the gather, then restore it; never clamp a bad positive index.
         physical_indices = page_table.index_select(
@@ -1800,6 +1821,8 @@ class DeepseekSparseAttnBackend(
         indexer_logical_page_table = None
 
         page_table_1_flattened = None
+        mtp_seed_page_table_flattened = None
+        mtp_seed_indexer_seq_lens_cpu = None
         topk_indices_offset = None
 
         # Centralized dispatch: decide all strategies for this batch
@@ -1926,6 +1949,21 @@ class DeepseekSparseAttnBackend(
                 kpool_inputs.full_seqlens_expanded = seqlens_expanded
 
             if can_dsa_prefill_cp_interleave(forward_batch):
+                # Stash the full-batch coordinates before filtering to this
+                # rank's requests; the MTP seed publisher indexes the whole
+                # batch, not just this rank's shard.
+                mtp_seed_indexer_seq_lens_cpu = indexer_seq_lens_cpu
+                if indexer_seq_lens_cpu.numel() > 0:
+                    mtp_seed_page_table_flattened = torch.cat(
+                        [
+                            page_table[i, :length]
+                            for i, length in enumerate(
+                                indexer_seq_lens_cpu.tolist()
+                            )
+                        ]
+                    )
+                else:
+                    mtp_seed_page_table_flattened = page_table.new_empty((0,))
                 strategy = get_cp_strategy()
                 seqlens_expanded = strategy.shard_local_tokens(seqlens_expanded)
                 extend_seq_lens_cpu, extend_seq_lens, bs_idx_cpu, bs_idx = (
@@ -2131,6 +2169,8 @@ class DeepseekSparseAttnBackend(
             indexer_seq_lens=indexer_seq_lens,
             token_to_batch_idx=token_to_batch_idx,
             prefill_cp_sharded=bs_idx_cpu is not None,
+            mtp_seed_page_table_flattened=mtp_seed_page_table_flattened,
+            mtp_seed_indexer_seq_lens_cpu=mtp_seed_indexer_seq_lens_cpu,
             topk_v2_plan=self._build_topk_v2_plan(seqlens_expanded),
             dcp_topk_length=self._dcp_topk_length_buffer(
                 forward_batch.forward_mode, seqlens_expanded
