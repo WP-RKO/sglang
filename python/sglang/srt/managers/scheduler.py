@@ -408,6 +408,10 @@ from sglang.srt.mem_cache.kv.alloc.forward_steps import (
     record_forward_writes,
 )
 from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionTracker
+from sglang.srt.mem_cache.prefill_budget import (
+    clear_step_activation_ceiling,
+    refresh_step_activation_ceiling,
+)
 from sglang.srt.mem_cache.prefill_match import PrefillScan, PrefixMatchMode
 from sglang.srt.mem_cache.prefill_plan import prefill_alignment
 from sglang.srt.mem_cache.static_kv_storage import StaticPoolShape, kv_storage_of
@@ -5228,6 +5232,7 @@ class Scheduler(
     ) -> NextBatchPlan:
         self.process_pending_chunked_abort()
         self._process_hicache_events()
+        refresh_step_activation_ceiling()
 
         staged = []
         if self.dllm_config is not None:
@@ -5310,17 +5315,21 @@ class Scheduler(
         # Admission gate: block batches during FLIP_MASK -> RECONFIG (stale expert map).
         # Below the merge, else last tick's launched prefill never joins running_batch.
         if self._elastic_scale_down_in_transition():
+            clear_step_activation_ceiling()
             return NextBatchPlan(batch_to_run=None, running_batch=running_batch)
 
-        if self.dllm_config is not None:
-            new_batch = self.get_new_batch_dllm(running_batch, staged)
-        elif self._should_defer_prefill(running_batch):
-            new_batch = None
-            self._negotiate_prefill_delayer_while_deferring()
-        else:
-            prefill_plan = self.get_new_batch_prefill(running_batch)
-            new_batch = prefill_plan.batch_to_run
-            running_batch = prefill_plan.running_batch
+        try:
+            if self.dllm_config is not None:
+                new_batch = self.get_new_batch_dllm(running_batch, staged)
+            elif self._should_defer_prefill(running_batch):
+                new_batch = None
+                self._negotiate_prefill_delayer_while_deferring()
+            else:
+                prefill_plan = self.get_new_batch_prefill(running_batch)
+                new_batch = prefill_plan.batch_to_run
+                running_batch = prefill_plan.running_batch
+        finally:
+            clear_step_activation_ceiling()
 
         need_mlp_sync = self.require_mlp_sync
         if (

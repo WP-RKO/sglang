@@ -58,7 +58,8 @@ from sglang.srt.mem_cache.kv.alloc.demand import (
 from sglang.srt.mem_cache.kv.state_storage import StateStorage
 
 _MOE_ACTIVATION_BYTES_PER_TOKEN = 0
-_ACTIVATION_CAP_UNSET = object()
+_UNSET = object()
+_step_activation_ceiling = _UNSET
 
 
 def register_moe_activation_bytes_per_token(bytes_per_token: int) -> None:
@@ -101,11 +102,11 @@ def _free_device_memory_bytes() -> Optional[int]:
 def _synchronize_prefill_chunk_ceiling(
     tokens: Optional[int],
 ) -> Optional[int]:
-    """Take the minimum chunk ceiling across TP ranks.
+    """Take the minimum chunk ceiling across all ranks.
 
     The ceiling derives from each rank's free device memory, which differs by
     visibility even when the model, batch and cache state match. A divergent
-    ceiling makes TP ranks schedule different chunk shapes; synchronize with
+    ceiling makes ranks schedule different chunk shapes; synchronize with
     MIN so every rank cuts at the most constrained rank's limit. None means no
     cap and is encoded as the maximum value.
     """
@@ -117,20 +118,47 @@ def _synchronize_prefill_chunk_ceiling(
             return tokens
         from sglang.srt.runtime_context import get_parallel
 
-        group = get_parallel().tp_group
+        group = get_parallel().world_group
         if group is None or group.world_size <= 1:
             return tokens
         sentinel = (1 << 62)
         value = torch.tensor(
             [sentinel if tokens is None else int(tokens)], dtype=torch.int64
         )
-        dist.all_reduce(
-            value, op=dist.ReduceOp.MIN, group=group.cpu_group
-        )
+        dist.all_reduce(value, op=dist.ReduceOp.MIN, group=group.cpu_group)
         synced = int(value.item())
         return None if synced >= sentinel else synced
     except Exception:
         return tokens
+
+
+def refresh_step_activation_ceiling() -> None:
+    """Compute the step's MoE activation ceiling once, before any admission.
+
+    A collective here runs at a common point in every scheduler step, so
+    rank-local admission decisions can no longer disagree on whether a
+    collective is issued. Models without a registered W4A8 footprint skip both
+    the device-memory sync and the collective.
+    """
+    global _step_activation_ceiling
+    bytes_per_token = get_moe_activation_bytes_per_token()
+    if bytes_per_token <= 0:
+        _step_activation_ceiling = None
+        return
+    margin = _moe_activation_safety_margin()
+    if margin <= 0:
+        _step_activation_ceiling = None
+        return
+    free_bytes = _free_device_memory_bytes()
+    affordable = None
+    if free_bytes is not None:
+        affordable = max(0, int(free_bytes / (bytes_per_token * margin)))
+    _step_activation_ceiling = _synchronize_prefill_chunk_ceiling(affordable)
+
+
+def clear_step_activation_ceiling() -> None:
+    global _step_activation_ceiling
+    _step_activation_ceiling = _UNSET
 
 
 
@@ -305,7 +333,7 @@ class PrefillBudget:
         self.total_offset = num_mixed_decode_tokens
         self.current_offset = num_mixed_decode_tokens
         self.swa_offset = 0
-        self._activation_affordable_cache = _ACTIVATION_CAP_UNSET
+        self._activation_affordable_cache = _step_activation_ceiling
 
     def ceil_paged_tokens(self, tokens: int) -> int:
         return -(-tokens // self.page_size) * self.page_size
@@ -318,7 +346,7 @@ class PrefillBudget:
         registered a footprint or the cap is disabled/unavailable.
         """
         cached = self._activation_affordable_cache
-        if cached is not _ACTIVATION_CAP_UNSET:
+        if cached is not _UNSET:
             return cached
         bytes_per_token = get_moe_activation_bytes_per_token()
         affordable = None

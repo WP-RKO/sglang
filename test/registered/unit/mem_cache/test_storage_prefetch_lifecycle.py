@@ -222,6 +222,7 @@ def _timeout_fixture(mode="buffer_only", policy="timeout"):
     cache.prefetch_timeout_base = 1.0
     cache.prefetch_timeout_per_page = 0.25
     cache.pp_rank = 0
+    cache._prefetch_vote_verdicts = {}
     cache._all_reduce = lambda tensor, op: None
     cache.inc_host_lock_ref = Mock()
     cache.dec_host_lock_ref = Mock()
@@ -305,7 +306,7 @@ def _two_rank_divergent_live_sets(rank, rendezvous):
         with patch("time.perf_counter", return_value=103.0):
             cache.check_hicache_events()
             assert [op for _, op in reduces] == [min_op, max_op], reduces
-            assert reduces[1][0] == [1, 1], reduces
+            assert reduces[1][0] == [[1, 1], [1, 1]], reduces
             # Rank 1 trips batch_is_full after one request; rank 0 polls both.
             for handle in handles[: 2 - rank]:
                 assert cache.check_prefetch_progress(handle)
@@ -320,6 +321,46 @@ def _two_rank_divergent_live_sets(rank, rendezvous):
         _assert_ranks_agree((outcome, [op for _, op in reduces]))
         assert outcome is True
         assert [op for _, op in reduces] == [min_op, max_op, min_op]
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+def _two_rank_split_completion(rank, rendezvous):
+    """A read that finished on rank0 must wait for rank1 before admission."""
+    torch.distributed.init_process_group(
+        "gloo",
+        init_method=f"file://{rendezvous}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        cache, operation = _timeout_fixture()
+        _arm_tick(cache, sync_counts=True)
+        reduces = []
+        cache._all_reduce = _counting_all_reduce(reduces)
+        with patch("time.perf_counter", return_value=100.0):
+            assert not cache.check_prefetch_progress(_REQ)
+        if rank == 0:
+            operation.mark_terminate()
+        with patch("time.perf_counter", return_value=100.2):
+            cache.check_hicache_events()
+        assert reduces[-1][0] == [[0], [1]], reduces
+        with patch("time.perf_counter", return_value=100.3):
+            first_poll = cache.check_prefetch_progress(_REQ)
+        _assert_ranks_agree((first_poll, len(cache.ongoing_prefetch)))
+        assert first_poll is False
+        assert _REQ in cache.ongoing_prefetch
+        if rank == 1:
+            operation.mark_terminate()
+        with patch("time.perf_counter", return_value=100.4):
+            cache.check_hicache_events()
+        assert reduces[-1][0] == [[0], [0]], reduces
+        with patch("time.perf_counter", return_value=100.5):
+            second_poll = cache.check_prefetch_progress(_REQ)
+        _assert_ranks_agree((second_poll, len(cache.ongoing_prefetch)))
+        assert second_poll is True
+        assert _REQ not in cache.ongoing_prefetch
     finally:
         torch.distributed.destroy_process_group()
 
@@ -448,7 +489,9 @@ class TestStoragePrefetchTimeout(unittest.TestCase):
         self.assertEqual(reduces, [])
         with patch("time.perf_counter", return_value=100.5):
             cache.check_hicache_events()
-        self.assertEqual(reduces, [([0, 0, 0, 0, 0], max_op)])
+        self.assertEqual(
+            reduces, [([[0, 0, 0, 0, 0], [1, 1, 1, 1, 1]], max_op)]
+        )
 
         # Budget 1.0 + 4 pages * 0.25 is long spent, yet a poll cannot cut.
         with patch("time.perf_counter", return_value=200.0):
@@ -457,7 +500,9 @@ class TestStoragePrefetchTimeout(unittest.TestCase):
             self.assertEqual(len(reduces), 1)
             cache.check_hicache_events()
             # A wait that never started (no blocked poll) contributes 0.
-            self.assertEqual(reduces[1], ([1, 1, 1, 1, 0], max_op))
+            self.assertEqual(
+                reduces[1], ([[1, 1, 1, 1, 0], [1, 1, 1, 1, 1]], max_op)
+            )
             # The vote terminates (the worker and the hit drain stop spending
             # on the span); the poll retires, with the deadline reason.
             self.assertFalse(
@@ -481,6 +526,27 @@ class TestStoragePrefetchTimeout(unittest.TestCase):
         cache.ongoing_prefetch.clear()
         cache.check_hicache_events()
         self.assertEqual(len(reduces), 2)
+
+    def test_locally_terminated_read_waits_for_the_tick_vote(self):
+        cache, operation = _timeout_fixture()
+        _arm_tick(cache)
+        with patch("time.perf_counter", return_value=100.0):
+            self.assertFalse(cache.check_prefetch_progress(_REQ))
+        operation.mark_terminate()
+        with patch("time.perf_counter", return_value=100.1):
+            self.assertFalse(cache.check_prefetch_progress(_REQ))
+        self.assertIn(_REQ, cache.ongoing_prefetch)
+        with patch("time.perf_counter", return_value=100.2):
+            cache.check_hicache_events()
+        with patch("time.perf_counter", return_value=100.3):
+            self.assertTrue(cache.check_prefetch_progress(_REQ))
+        self.assertNotIn(_REQ, cache.ongoing_prefetch)
+
+    def test_split_completion_holds_until_all_ranks_finish(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fork_ranks(
+                _two_rank_split_completion, args=(f"{tmpdir}/gloo",), nprocs=2
+            )
 
     def test_divergent_live_prefetch_sets_raise_on_every_rank_in_the_same_tick(
         self,

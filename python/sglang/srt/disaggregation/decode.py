@@ -165,6 +165,10 @@ from sglang.srt.mem_cache.memory_pool import (
     KVCache,
     ReqToTokenPool,
 )
+from sglang.srt.mem_cache.prefill_budget import (
+    clear_step_activation_ceiling,
+    refresh_step_activation_ceiling,
+)
 from sglang.srt.mem_cache.prefill_match import PrefixMatchMode
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage, kv_storage_of
 from sglang.srt.mem_cache.utils import get_num_new_pages
@@ -4237,32 +4241,36 @@ class SchedulerDisaggregationDecodeMixin:
             if self.pause_state.paused:
                 self._record_scheduler_state_for_paused_engine()
                 continue
-            self.process_decode_queue()
+            refresh_step_activation_ceiling()
+            try:
+                self.process_decode_queue()
 
-            # Get the next batch to run
-            plan = self.get_next_disagg_decode_batch_to_run(
-                running_batch=self.running_batch
-            )
-            self.running_batch = plan.running_batch
-            batch = plan.batch_to_run
-            batch = self.ngram_embedding_manager.prepare_for_forward(
-                batch, chunked_req=self.chunked_req
-            )
-            self.cur_batch_for_debug = batch
-            self._flush_staging_scatters()
+                # Get the next batch to run
+                plan = self.get_next_disagg_decode_batch_to_run(
+                    running_batch=self.running_batch
+                )
+                self.running_batch = plan.running_batch
+                batch = plan.batch_to_run
+                batch = self.ngram_embedding_manager.prepare_for_forward(
+                    batch, chunked_req=self.chunked_req
+                )
+                self.cur_batch_for_debug = batch
+                self._flush_staging_scatters()
 
-            # Launch the current batch
-            if batch:
-                result = self.run_batch(batch)
-                self.process_batch_result(batch, result)
-            else:
-                # When the server is idle, do self-check and re-init some states
-                self._sched_idled = True
-                self.on_idle()
+                # Launch the current batch
+                if batch:
+                    result = self.run_batch(batch)
+                    self.process_batch_result(batch, result)
+                else:
+                    # When the server is idle, do self-check and re-init some states
+                    self._sched_idled = True
+                    self.on_idle()
 
-            # Update last_batch
-            self.last_batch = batch
-            self.invariant_checker.run(CheckPhase.BUSY, batch)
+                # Update last_batch
+                self.last_batch = batch
+                self.invariant_checker.run(CheckPhase.BUSY, batch)
+            finally:
+                clear_step_activation_ceiling()
 
     @staticmethod
     def _nonblocking_admit_enabled() -> bool:
@@ -4295,57 +4303,65 @@ class SchedulerDisaggregationDecodeMixin:
             if self.pause_state.paused:
                 self._record_scheduler_state_for_paused_engine()
                 continue
-            prealloc_deferred = self.process_decode_queue(defer_prealloc=defer_prealloc)
-
-            # overlap + spec + grammar is unsupported (would desync DP ranks).
-            if self.should_process_last_batch_early(self.last_batch):
-                self._process_previous_decode_step()
-
-            with _decode_span(name="select_batch", step=self.forward_ct + 1):
-                plan = self.get_next_disagg_decode_batch_to_run(
-                    running_batch=self.running_batch, overlap=True
+            refresh_step_activation_ceiling()
+            try:
+                prealloc_deferred = self.process_decode_queue(
+                    defer_prealloc=defer_prealloc
                 )
-                # Selection may have consumed the previous step.
-                process_after_launch = bool(self.inflight_steps)
-                self.running_batch = plan.running_batch
-                batch = plan.batch_to_run
-                batch = self.ngram_embedding_manager.prepare_for_forward(
-                    batch, chunked_req=self.chunked_req
+
+                # overlap + spec + grammar is unsupported (would desync DP ranks).
+                if self.should_process_last_batch_early(self.last_batch):
+                    self._process_previous_decode_step()
+
+                with _decode_span(name="select_batch", step=self.forward_ct + 1):
+                    plan = self.get_next_disagg_decode_batch_to_run(
+                        running_batch=self.running_batch, overlap=True
+                    )
+                    # Selection may have consumed the previous step.
+                    process_after_launch = bool(self.inflight_steps)
+                    self.running_batch = plan.running_batch
+                    batch = plan.batch_to_run
+                    batch = self.ngram_embedding_manager.prepare_for_forward(
+                        batch, chunked_req=self.chunked_req
+                    )
+                    self.cur_batch_for_debug = batch
+                    self._flush_staging_scatters()
+
+                prealloc_now = (
+                    prealloc_deferred
+                    and not self.disagg_decode_prealloc_queue.retracted_queue
                 )
-                self.cur_batch_for_debug = batch
-                self._flush_staging_scatters()
 
-            prealloc_now = (
-                prealloc_deferred
-                and not self.disagg_decode_prealloc_queue.retracted_queue
-            )
+                # Launch the current batch
+                if batch:
+                    with _decode_span(name="forward", step=self.forward_ct + 1):
+                        batch_result = self.run_batch(batch)
+                    # Allocation may read page indices back to the host. Submit it
+                    # before the scheduler's WAR wait, after launching this forward,
+                    # unless batch selection retracted a request onto retracted_queue.
+                    if prealloc_now:
+                        self._preallocate_new_requests()
+                    with _decode_span(name="queue_result", step=batch.forward_iter):
+                        self._apply_war_barrier()
+                        self.inflight_steps.push(
+                            InflightStep(batch.copy(), batch_result)
+                        )
+                else:
+                    if prealloc_now:
+                        self._preallocate_new_requests()
+                    self._sched_idled = True
 
-            # Launch the current batch
-            if batch:
-                with _decode_span(name="forward", step=self.forward_ct + 1):
-                    batch_result = self.run_batch(batch)
-                # Allocation may read page indices back to the host. Submit it
-                # before the scheduler's WAR wait, after launching this forward,
-                # unless batch selection retracted a request onto retracted_queue.
-                if prealloc_now:
-                    self._preallocate_new_requests()
-                with _decode_span(name="queue_result", step=batch.forward_iter):
-                    self._apply_war_barrier()
-                    self.inflight_steps.push(InflightStep(batch.copy(), batch_result))
-            else:
-                if prealloc_now:
-                    self._preallocate_new_requests()
-                self._sched_idled = True
+                # Process the last batch
+                if process_after_launch:
+                    self._process_previous_decode_step()
+                elif self.last_batch is None and batch is None:
+                    self.on_idle()
 
-            # Process the last batch
-            if process_after_launch:
-                self._process_previous_decode_step()
-            elif self.last_batch is None and batch is None:
-                self.on_idle()
-
-            # Update last_batch
-            self.last_batch = batch
-            self.invariant_checker.run(CheckPhase.BUSY, batch)
+                # Update last_batch
+                self.last_batch = batch
+                self.invariant_checker.run(CheckPhase.BUSY, batch)
+            finally:
+                clear_step_activation_ceiling()
 
     def _flush_staging_scatters(self: Scheduler) -> None:
         handler = self.disagg_decode_transfer_queue.staging_handler

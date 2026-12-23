@@ -114,6 +114,10 @@ from sglang.srt.mem_cache.common import (
 )
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
+from sglang.srt.mem_cache.prefill_budget import (
+    clear_step_activation_ceiling,
+    refresh_step_activation_ceiling,
+)
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.observability.req_time_stats import set_schedule_time_batch
@@ -1377,6 +1381,7 @@ class SchedulerDisaggregationPrefillMixin:
         self._process_hicache_events(
             should_retry_storage_prefetch=should_retry_storage_prefetch
         )
+        refresh_step_activation_ceiling()
         if self.enable_hicache_storage:
             self.yield_storage_prefetch()
 
@@ -1394,9 +1399,12 @@ class SchedulerDisaggregationPrefillMixin:
             if last_batch is not None:
                 last_batch.prefill_chunk_processed = True
 
-        prefill_plan = self.get_new_batch_prefill(running_batch)
-        batch = prefill_plan.batch_to_run
-        running_batch = prefill_plan.running_batch
+        try:
+            prefill_plan = self.get_new_batch_prefill(running_batch)
+            batch = prefill_plan.batch_to_run
+            running_batch = prefill_plan.running_batch
+        finally:
+            clear_step_activation_ceiling()
         self.signal_prefill_start_decode_readiness(batch)
         batch = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(batch)
 

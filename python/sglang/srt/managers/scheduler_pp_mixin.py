@@ -51,6 +51,10 @@ from sglang.srt.managers.utils import (
 )
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator
 from sglang.srt.mem_cache.kv.alloc.invariants import STAGE_CAPACITY_AGREEMENT
+from sglang.srt.mem_cache.prefill_budget import (
+    clear_step_activation_ceiling,
+    refresh_step_activation_ceiling,
+)
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -660,11 +664,15 @@ class SchedulerPPMixin:
                 self._process_hicache_events()
                 batch = None
                 if self.pause_state.may_launch():
-                    prefill_plan = self.get_new_batch_prefill(self.running_batch)
-                    batch = prefill_plan.batch_to_run
-                    self.running_batch = prefill_plan.running_batch
-                    self.signal_prefill_start_decode_readiness(batch)
-                    batch = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(batch)
+                    refresh_step_activation_ceiling()
+                    try:
+                        prefill_plan = self.get_new_batch_prefill(self.running_batch)
+                        batch = prefill_plan.batch_to_run
+                        self.running_batch = prefill_plan.running_batch
+                        self.signal_prefill_start_decode_readiness(batch)
+                        batch = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(batch)
+                    finally:
+                        clear_step_activation_ceiling()
                 self.mbs[mb_id] = batch
                 self.running_mbs[mb_id] = self.running_batch
 

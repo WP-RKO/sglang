@@ -1313,5 +1313,81 @@ class TestFixedPoolStateSlotBudget(CustomTestCase):
         self.assertEqual(budget.state_slots_with_load_back(fresh_hicache), 2)
 
 
+class TestStepActivationCeiling(unittest.TestCase):
+    def setUp(self):
+        prefill_budget.clear_step_activation_ceiling()
+
+    def tearDown(self):
+        prefill_budget.clear_step_activation_ceiling()
+
+    @staticmethod
+    def _budget():
+        return PrefillBudget(
+            SimpleNamespace(state=None, page_size=1, available_size=lambda: 1000),
+            SimpleNamespace(supports_mamba=lambda: False, evictable_size=lambda: 0),
+        )
+
+    def test_outside_step_falls_back_to_lazy_self_compute(self):
+        with (
+            patch.object(prefill_budget, "_MOE_ACTIVATION_BYTES_PER_TOKEN", 100),
+            patch.object(
+                prefill_budget, "_moe_activation_safety_margin", return_value=3.0
+            ),
+            patch.object(
+                prefill_budget, "_free_device_memory_bytes", return_value=12000
+            ) as free_bytes,
+            patch.object(
+                prefill_budget,
+                "_synchronize_prefill_chunk_ceiling",
+                side_effect=lambda tokens: tokens,
+            ) as sync,
+        ):
+            budget = self._budget()
+            self.assertEqual(budget._activation_affordable_tokens(), 40)
+            self.assertEqual(budget._activation_affordable_tokens(), 40)
+            free_bytes.assert_called_once()
+            sync.assert_called_once_with(40)
+
+    def test_inside_step_consumes_the_refreshed_ceiling(self):
+        with (
+            patch.object(prefill_budget, "_MOE_ACTIVATION_BYTES_PER_TOKEN", 100),
+            patch.object(
+                prefill_budget, "_moe_activation_safety_margin", return_value=3.0
+            ),
+            patch.object(
+                prefill_budget, "_free_device_memory_bytes", return_value=12000
+            ) as free_bytes,
+            patch.object(
+                prefill_budget,
+                "_synchronize_prefill_chunk_ceiling",
+                side_effect=lambda tokens: tokens,
+            ) as sync,
+        ):
+            prefill_budget.refresh_step_activation_ceiling()
+            free_bytes.assert_called_once()
+            sync.assert_called_once_with(40)
+            budget = self._budget()
+            self.assertEqual(budget._activation_affordable_tokens(), 40)
+            self.assertEqual(self._budget()._activation_affordable_tokens(), 40)
+            free_bytes.assert_called_once()
+            sync.assert_called_once()
+
+    def test_unregistered_model_refreshes_to_none_without_collectives(self):
+        with (
+            patch.object(prefill_budget, "_MOE_ACTIVATION_BYTES_PER_TOKEN", 0),
+            patch.object(
+                prefill_budget, "_free_device_memory_bytes"
+            ) as free_bytes,
+            patch.object(
+                prefill_budget, "_synchronize_prefill_chunk_ceiling"
+            ) as sync,
+        ):
+            prefill_budget.refresh_step_activation_ceiling()
+            budget = self._budget()
+            self.assertIsNone(budget._activation_affordable_tokens())
+            free_bytes.assert_not_called()
+            sync.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -643,6 +643,9 @@ class UnifiedRadixCache(BasePrefixCache):
         self._storage_swa_gap_end_by_reqid: dict[CacheRequestHandle, int] = {}
         self.ongoing_prefetch: dict[CacheRequestHandle, _OngoingPrefetch] = {}
         self._storage_prefetch_wait: dict[CacheRequestHandle, _StoragePrefetchWait] = {}
+        self._prefetch_vote_verdicts: dict[
+            CacheRequestHandle, tuple[PrefetchOperation, bool, bool]
+        ] = {}
         # Rank-agreed L3-hit tokens not yet resolved as usable or unfulfilled.
         # Cache-mode entries survive L3->L2 until H2D succeeds or admission
         # fails; buffer-mode entries survive staging until the H2D ack.
@@ -3577,6 +3580,15 @@ class UnifiedRadixCache(BasePrefixCache):
         operation.deadline_expired = True
         self._record_storage_prefetch_deadline(operation.handle)
 
+    def _prefetch_termination_agreed(
+        self, request: CacheRequestHandle, operation: PrefetchOperation
+    ) -> bool:
+        entry = getattr(self, "_prefetch_vote_verdicts", {}).get(request)
+        if entry is None or entry[0] is not operation:
+            return False
+        _, expired, not_terminated = entry
+        return expired or not not_terminated
+
     @rank_consensus(same_results=True)
     def _can_terminate_prefetch(self, operation: PrefetchOperation) -> bool:
         if self.prefetch_stop_policy == "best_effort":
@@ -3613,26 +3625,46 @@ class UnifiedRadixCache(BasePrefixCache):
         relays the verdict along PP. A stream with a storage operation uses the
         normal termination path. A stream between operations is retired here on
         every rank, even if only one rank has polled it.
+
+        The second verdict row carries each operation's ``not_terminated``
+        state, so admission polls hold a locally finished read until every
+        rank's termination is visible (or the agreed deadline retires it).
         """
         if self.prefetch_stop_policy != "timeout":
             return
+        self._prefetch_vote_verdicts = {}
         candidates = self._storage_deadline_candidates()
         if not candidates:
             return
         expired = [0] * len(candidates)
+        not_terminated = [0] * len(candidates)
         if self.pp_rank == 0:
-            expired = [
-                int(
-                    self._prefetch_deadline_expired(operation)
-                    if operation is not None
-                    else self._storage_prefetch_wait_expired(request)
-                )
-                for request, operation in candidates.items()
-            ]
-        verdicts = torch.tensor(expired, dtype=torch.int, device="cpu")
+            for index, (request, operation) in enumerate(candidates.items()):
+                if operation is None:
+                    expired[index] = int(
+                        self._storage_prefetch_wait_expired(request)
+                    )
+                    not_terminated[index] = 1
+                else:
+                    expired[index] = int(
+                        self._prefetch_deadline_expired(operation)
+                    )
+                    not_terminated[index] = int(not operation.is_terminated())
+        verdicts = torch.tensor(
+            [expired, not_terminated], dtype=torch.int, device="cpu"
+        )
         self._all_reduce(verdicts, torch.distributed.ReduceOp.MAX)
-        for (request, operation), verdict in zip(candidates.items(), verdicts.tolist()):
-            if not verdict:
+        expired_verdicts, not_terminated_verdicts = verdicts.tolist()
+        for (request, operation), expired_verdict, not_terminated_verdict in zip(
+            candidates.items(), expired_verdicts, not_terminated_verdicts
+        ):
+            if operation is not None:
+                self._prefetch_vote_verdicts[request] = (
+                    operation,
+                    bool(expired_verdict),
+                    bool(not_terminated_verdict),
+                )
+            if not expired_verdict:
                 continue
             if operation is None:
                 self._record_storage_prefetch_deadline(request)
@@ -3814,6 +3846,13 @@ class UnifiedRadixCache(BasePrefixCache):
                 return False
             if self.prefetch_stop_policy == "timeout":
                 self._mark_prefetch_deadline_expired(operation)
+        elif self.prefetch_stop_policy == "timeout" and not (
+            self._prefetch_termination_agreed(request, operation)
+        ):
+            self._start_storage_prefetch_wait(
+                request, operation.stats_requested_tokens
+            )
+            return False
 
         self.cache_controller.terminate_prefetch(operation)
         if operation.host_indices is None:
